@@ -614,6 +614,40 @@ h3 {
   pointer-events: none;
 }
 
+.invite {
+  display: grid;
+  justify-items: start;
+  gap: 0.7rem;
+  padding: 0.9rem 1rem;
+  border: 1px dashed color-mix(in srgb, currentColor 34%, transparent);
+  border-radius: 0.9rem;
+  font-size: 0.9375rem;
+  line-height: 1.45;
+}
+
+.invite-link {
+  display: flex;
+  gap: 0.5rem;
+  width: 100%;
+}
+
+.invite-link input {
+  flex: 1;
+  min-width: 0;
+  padding: 0.45rem 0.8rem;
+  border: 1px solid color-mix(in srgb, currentColor 32%, transparent);
+  border-radius: 10rem;
+  background: transparent;
+  color: inherit;
+  font-family: var(--font-mono, monospace);
+  font-size: 0.8125rem;
+}
+
+.invite-late {
+  font-weight: 600;
+  color: var(--clay);
+}
+
 .settings {
   display: grid;
   gap: 0.7rem;

@@ -35,21 +35,38 @@ type Props = {
   trays?: boolean;
   /** Milliseconds a seed takes to drop, so that the hand keeps time with it. */
   pace?: number;
+  /** Whose side the board is seen from: that player's rows are the near ones. South's, unless said. */
+  from?: Player;
   onPick?: (pit: number) => void;
 };
 
-/** Where a pit sits as South sees the board: row 0 is North's back row. */
-export function cell(player: Player, pit: number): { row: number; col: number } {
-  if (player === SOUTH) return pit < FRONT ? { row: 2, col: pit } : { row: 3, col: PITS - 1 - pit };
-  return pit < FRONT ? { row: 1, col: FRONT - 1 - pit } : { row: 0, col: pit - FRONT };
+/**
+ * Where a pit sits on the screen. Seen from South, row 0 is North's back
+ * row; seen from North the board is turned half way round.
+ */
+export function cell(player: Player, pit: number, from: Player = SOUTH): { row: number; col: number } {
+  const seen =
+    player === SOUTH
+      ? pit < FRONT
+        ? { row: 2, col: pit }
+        : { row: 3, col: PITS - 1 - pit }
+      : pit < FRONT
+        ? { row: 1, col: FRONT - 1 - pit }
+        : { row: 0, col: pit - FRONT };
+  return from === SOUTH ? seen : { row: 3 - seen.row, col: FRONT - 1 - seen.col };
 }
 
-const CELLS = ([NORTH, SOUTH] as const)
-  .flatMap((player) => Array.from({ length: PITS }, (_, pit) => ({ player, pit, ...cell(player, pit) })))
-  .sort((a, b) => a.row - b.row || a.col - b.col);
+/** Every pit in the order it is read on the screen, for each side the board can be seen from. */
+const CELLS = ([SOUTH, NORTH] as const).map((from) =>
+  ([NORTH, SOUTH] as const)
+    .flatMap((player) =>
+      Array.from({ length: PITS }, (_, pit) => ({ player, pit, ...cell(player, pit, from) })),
+    )
+    .sort((a, b) => a.row - b.row || a.col - b.col),
+);
 
-const centre = (player: Player, pit: number): CSSProperties => {
-  const { row, col } = cell(player, pit);
+const centre = (player: Player, pit: number, from: Player): CSSProperties => {
+  const { row, col } = cell(player, pit, from);
   return { left: `${(col + 0.5) * 12.5}%`, top: `${(row + 0.5) * 25}%` };
 };
 
@@ -105,14 +122,16 @@ export function Board({
   tags,
   trays,
   pace = 150,
+  from = SOUTH,
   onPick,
 }: Props) {
+  const far = from === SOUTH ? NORTH : SOUTH;
   return (
     <div className="board-frame" style={{ "--pace": `${pace}ms` } as CSSProperties}>
       <div className="board">
-        {trays && <Tray player={NORTH} count={view.store[NORTH]} />}
+        {trays && <Tray player={far} count={view.store[far]} />}
         <div className="board-grid" role="group" aria-label={label}>
-          {CELLS.map(({ player, pit, row, col }) => {
+          {CELLS[from].map(({ player, pit, row, col }) => {
             const count = view.pits[player][pit];
             const open = pick?.player === player && pick.pits.has(pit);
             const mark = marks?.find((entry) => entry.player === player && entry.pit === pit);
@@ -144,12 +163,12 @@ export function Board({
             );
           })}
           {tags?.map((tag) => (
-            <span key={`${tag.player}-${tag.pit}`} className="tag" style={centre(tag.player, tag.pit)}>
+            <span key={`${tag.player}-${tag.pit}`} className="tag" style={centre(tag.player, tag.pit, from)}>
               {tag.text}
             </span>
           ))}
           {hand && (
-            <span className="hand" style={centre(hand.player, hand.pit)} aria-hidden="true">
+            <span className="hand" style={centre(hand.player, hand.pit, from)} aria-hidden="true">
               {hand.count}
             </span>
           )}
@@ -160,7 +179,7 @@ export function Board({
               type="button"
               className="arrow"
               data-screen={option.screen}
-              style={centre(choices.player, choices.pit)}
+              style={centre(choices.player, choices.pit, from)}
               aria-label={option.label}
               title={option.label}
               onClick={option.onChoose}
@@ -171,7 +190,7 @@ export function Board({
             </button>
           ))}
         </div>
-        {trays && <Tray player={SOUTH} count={view.store[SOUTH]} />}
+        {trays && <Tray player={from} count={view.store[from]} />}
       </div>
     </div>
   );
