@@ -22,10 +22,11 @@ import {
 import { Board, type Mark } from "@/components/board";
 import { arrows } from "@/components/choices";
 import { Segment } from "@/components/segment";
+import { type RoomHandle, useRoom } from "@/components/use-room";
 import { useMove, useSowing } from "@/components/use-sowing";
 import { knock } from "@/lib/sound";
 
-type Opponent = LevelId | "friend";
+type Opponent = LevelId | "friend" | "link";
 type Entry = { before: State; text: string };
 
 const VARIANTS = [
@@ -36,7 +37,16 @@ const VARIANTS = [
 const OPPONENTS = [
   ...LEVELS.map((level) => ({ id: level.id, name: level.name, title: `The computer as ${level.gloss}` })),
   { id: "friend", name: "A friend", title: "Two players, taking turns on this screen" },
+  { id: "link", name: "By link", title: "Two players, each on their own screen" },
 ] as const;
+
+const TROUBLES = {
+  full: "This game already has two players.",
+  gone: "This game is no longer there. A game is kept for a day after its last move.",
+  down: "Playing by link is not available right now.",
+  busy: "Too many games have been started from here in the last hour. Try again later.",
+  apart: "The two boards no longer agree, so this game cannot go on.",
+} as const;
 
 const PACES = [
   { id: "slow", name: "Slow", ms: 300 },
@@ -60,12 +70,40 @@ export function Play() {
   const sowing = useSowing(state, sound ? heard : undefined);
   const mover = useMove(sowing);
   const moves = useRef<HTMLOListElement>(null);
+  const over = state.winner !== null;
+
+  const set = (to: State, entries: readonly Entry[]) => {
+    setState(to);
+    setLog(entries);
+    setChosen(null);
+    setHint(null);
+    sowing.show(to);
+    mover.rest();
+  };
+
+  const room = useRoom((kind) => {
+    setVariant(kind);
+    set(initial(kind), []);
+  }, over);
+  const { game } = room;
 
   const ms = PACES.find((entry) => entry.id === pace)!.ms;
-  const level = LEVELS.find((entry) => entry.id === opponent);
-  const names = level ? (["You", level.name] as const) : (["South", "North"] as const);
-  const over = state.winner !== null;
-  const human = !level || state.turn === SOUTH;
+  // A game by link is on when it was chosen here, or when the address names one.
+  const linked = opponent === "link" || room.status !== "off";
+  const against: Opponent = linked ? "link" : opponent;
+  const level = linked ? undefined : LEVELS.find((entry) => entry.id === opponent);
+  /** The player at this screen, when there is only one. */
+  const me: Player | null = level ? SOUTH : game ? game.seat : null;
+  const near = me === NORTH ? NORTH : SOUTH;
+  const far = near === SOUTH ? NORTH : SOUTH;
+  const names = level
+    ? (["You", level.name] as const)
+    : game
+      ? game.seat === SOUTH
+        ? (["You", "Your friend"] as const)
+        : (["Your friend", "You"] as const)
+      : (["South", "North"] as const);
+  const human = linked ? Boolean(game?.joined) && state.turn === me : !level || state.turn === SOUTH;
   const waiting = !over && !mover.busy;
 
   const options = useMemo(() => (waiting && human ? outcomes(state, true) : []), [waiting, human, state]);
@@ -79,11 +117,15 @@ export function Play() {
     mover.rest();
   };
 
-  const go = async (group: readonly Outcome[]) => {
+  /** Plays a move out on the board. One made here in a game by link is sent to the other player. */
+  const go = async (group: readonly Outcome[], theirs = false) => {
     setChosen(null);
     setHint(null);
+    const ply = log.length;
     const made = await mover.perform(state, group, ms);
-    if (made) commit(state, made);
+    if (!made) return;
+    commit(state, made);
+    if (game && !theirs) room.send(ply, made.move);
   };
 
   const pick = (pit: number) => {
@@ -106,23 +148,57 @@ export function Play() {
     return () => clearTimeout(timer);
   }, [thinking, state]);
 
+  /** Brings the board up to the moves the game by link holds. */
+  const follow = useEffectEvent(() => {
+    if (!game) return;
+    const pending = game.moves.slice(log.length);
+    if (pending.length === 1) {
+      const outcome = play(state, pending[0]);
+      if (outcome) void go([outcome], true);
+      else room.fail("apart");
+      return;
+    }
+    // More than one move behind is a game come back to: its position is set, not played out again.
+    let at = state;
+    const entries = [...log];
+    for (const move of pending) {
+      const outcome = play(at, move);
+      if (!outcome) return room.fail("apart");
+      entries.push({ before: at, text: notate(at, outcome) });
+      at = outcome.next;
+    }
+    set(at, entries);
+  });
+
+  const behind = Boolean(game) && !mover.busy && game!.moves.length > log.length;
+  useEffect(() => {
+    if (!behind) return;
+    const timer = setTimeout(() => follow(), 120);
+    return () => clearTimeout(timer);
+  }, [behind, state]);
+
   useEffect(() => {
     const list = moves.current;
     if (list) list.scrollTop = list.scrollHeight;
   }, [log]);
 
-  const set = (to: State, entries: readonly Entry[]) => {
-    setState(to);
-    setLog(entries);
-    setChosen(null);
-    setHint(null);
-    sowing.show(to);
-    mover.rest();
-  };
-
   const begin = (kind: Variant) => {
+    // A new game leaves a game by link, and stays ready to start another.
+    if (linked) {
+      room.leave();
+      setOpponent("link");
+    }
     setVariant(kind);
     set(initial(kind), []);
+  };
+
+  const face = (to: Opponent) => {
+    if (to === against) return;
+    if (linked || to === "link") {
+      room.leave();
+      set(initial(variant), []);
+    }
+    setOpponent(to);
   };
 
   const undo = () => {
@@ -139,7 +215,8 @@ export function Play() {
     if (!best) return;
     const { pit } = best.move;
     const row = pit < FRONT ? "front" : "back";
-    const way = sidesAt(state, options, pit).length > 1 ? `, ${hand(state.turn, side(state, best))}` : "";
+    const way =
+      sidesAt(state, options, pit).length > 1 ? `, ${hand(state.turn, side(state, best), near)}` : "";
     setChosen(null);
     setHint({ pit, text: `Try pit ${pitNumber(pit)} of the ${row} row${way}.` });
   };
@@ -160,31 +237,32 @@ export function Play() {
     <div className="play">
       <div className="table">
         <div className="seat">
-          <span className="seat-name">{level ? level.name : "North"}</span>
-          <span className="seat-seeds">{total[NORTH]} seeds</span>
+          <span className="seat-name">{names[far]}</span>
+          <span className="seat-seeds">{total[far]} seeds</span>
         </div>
         <Board
           view={sowing.view}
           hand={sowing.hand}
-          label="The Bao board, seen from South"
+          label={`The Bao board, seen from ${near === SOUTH ? "South" : "North"}`}
+          from={near}
           trays={variant === "kiswahili"}
           pace={ms}
           pick={options.length > 0 ? { player: state.turn, pits: open } : null}
           chosen={chosen}
-          choices={chosen === null ? null : arrows(state, options, chosen, (group) => void go(group))}
+          choices={chosen === null ? null : arrows(state, options, chosen, (group) => void go(group), near)}
           marks={marks}
           onPick={pick}
         />
         <div className="seat">
-          <span className="seat-name">{level ? "You" : "South"}</span>
-          <span className="seat-seeds">{total[SOUTH]} seeds</span>
+          <span className="seat-name">{names[near]}</span>
+          <span className="seat-seeds">{total[near]} seeds</span>
         </div>
         <div
           className="balance"
           role="img"
           aria-label={`Seeds held: South ${total[SOUTH]}, North ${total[NORTH]}`}
         >
-          <span style={{ width: `${(total[SOUTH] / 64) * 100}%` }} />
+          <span style={{ width: `${(total[near] / 64) * 100}%` }} />
         </div>
       </div>
 
@@ -195,6 +273,14 @@ export function Play() {
             {describe({
               state,
               names,
+              me,
+              wait: linked
+                ? !game
+                  ? "Start a game by link, and send the link to a friend."
+                  : game.joined
+                    ? "Your friend to play."
+                    : "Waiting for your friend to open the link."
+                : null,
               human,
               busy: mover.busy,
               asking: mover.asking,
@@ -215,12 +301,14 @@ export function Play() {
           )}
         </div>
 
+        {linked && <Invite room={room} onStart={() => void room.start(variant)} />}
+
         <div className="actions">
           <button
             type="button"
             className="button"
             data-kind="quiet"
-            disabled={log.length === 0}
+            disabled={log.length === 0 || linked}
             onClick={undo}
           >
             Take back
@@ -229,7 +317,7 @@ export function Play() {
             type="button"
             className="button"
             data-kind="quiet"
-            disabled={options.length === 0}
+            disabled={options.length === 0 || linked}
             onClick={suggest}
           >
             Hint
@@ -250,7 +338,7 @@ export function Play() {
 
         <div className="settings">
           <Segment label="Game" value={variant} options={VARIANTS} onChange={begin} />
-          <Segment label="Against" value={opponent} options={OPPONENTS} onChange={setOpponent} />
+          <Segment label="Against" value={against} options={OPPONENTS} onChange={face} />
           <Segment label="Pace" value={pace} options={PACES} onChange={setPace} />
           <Segment
             label="Sound"
@@ -284,9 +372,71 @@ export function Play() {
   );
 }
 
-/** A direction as it is seen on the screen, where North's left is on the right. */
-function hand(player: Player, letter: "L" | "R"): string {
-  return (letter === "L") === (player === SOUTH) ? "to the left" : "to the right";
+/** What a game by link needs said about it: how to start one, the link to send, or what went wrong. */
+function Invite({ room, onStart }: { room: RoomHandle; onStart: () => void }) {
+  const [copied, setCopied] = useState(false);
+  const { status, game, trouble } = room;
+
+  const copy = async () => {
+    if (!game) return;
+    try {
+      await navigator.clipboard.writeText(game.link);
+      setCopied(true);
+    } catch {
+      // Without the clipboard the link is still in the box, and in the address bar.
+    }
+  };
+
+  return (
+    <div className="invite" aria-live="polite">
+      {status === "off" && (
+        <>
+          <p>Play a friend who is somewhere else. Start a game, send them the link, and you play South.</p>
+          <button type="button" className="button" onClick={onStart}>
+            Start a game by link
+          </button>
+        </>
+      )}
+      {status === "opening" && <p>Setting up the game.</p>}
+      {trouble && (
+        <>
+          <p>{TROUBLES[trouble]}</p>
+          <button type="button" className="button" data-kind="quiet" onClick={room.leave}>
+            Start another
+          </button>
+        </>
+      )}
+      {game && !game.joined && (
+        <>
+          <p>Send this link to your friend. The game starts when they open it.</p>
+          <div className="invite-link">
+            <input
+              type="text"
+              readOnly
+              value={game.link}
+              aria-label="The link to this game"
+              onFocus={(event) => event.target.select()}
+            />
+            <button type="button" className="button" onClick={copy}>
+              {copied ? "Copied" : "Copy link"}
+            </button>
+          </div>
+        </>
+      )}
+      {game?.joined && (
+        <p>
+          You are playing {game.seat === SOUTH ? "South, who moved first" : "North, who moves second"}. The
+          game is kept for a day after its last move, and this link brings you back to it.
+        </p>
+      )}
+      {game?.late && <p className="invite-late">The connection dropped. Trying again.</p>}
+    </div>
+  );
+}
+
+/** A direction as it is seen on the screen: a player's left is on the left only from that player's side. */
+function hand(player: Player, letter: "L" | "R", from: Player): string {
+  return (letter === "L") === (player === from) ? "to the left" : "to the right";
 }
 
 function stage(state: State, plies: number): string {
@@ -301,6 +451,8 @@ function stage(state: State, plies: number): string {
 function describe({
   state,
   names,
+  me,
+  wait,
   human,
   busy,
   asking,
@@ -309,20 +461,24 @@ function describe({
 }: {
   state: State;
   names: readonly [string, string];
+  /** The player at this screen, when there is only one. */
+  me: Player | null;
+  /** What to say while this screen cannot move in a game by link. */
+  wait: string | null;
   human: boolean;
   busy: boolean;
   asking: boolean;
   choosing: boolean;
   capture: boolean;
 }): string {
-  const you = names[SOUTH] === "You";
+  const mine = me === state.turn;
   const mover = names[state.turn];
 
   if (state.winner !== null) {
     const loser = state.winner === SOUTH ? NORTH : SOUTH;
-    const lost = you && loser === SOUTH;
+    const lost = me === loser;
     const bare = state.pits[loser].slice(0, FRONT).every((count) => count === 0);
-    const won = you && state.winner === SOUTH ? "You have won" : `${names[state.winner]} has won`;
+    const won = me === state.winner ? "You have won" : `${names[state.winner]} has won`;
     const why = bare
       ? `${lost ? "your" : `${names[loser]}'s`} front row is empty`
       : `${lost ? "you have" : `${names[loser]} has`} no move left`;
@@ -331,10 +487,10 @@ function describe({
     return `${won}: ${why}.${inHand}`;
   }
   if (asking) return "The last seed fell in the house. Stop there, or lift the house and sow on?";
-  if (busy) return you && state.turn === SOUTH ? "Sowing." : `${mover} is sowing.`;
-  if (!human) return `${mover} is thinking.`;
+  if (busy) return mine ? "Sowing." : `${mover} is sowing.`;
+  if (!human) return wait ?? `${mover} is thinking.`;
 
-  const turn = you ? "Your turn." : `${mover} to play.`;
+  const turn = mine ? "Your turn." : `${mover} to play.`;
   if (choosing) {
     return `${turn} ${capture && inNamua(state) ? "Sow the captured seeds from which end?" : "Sow which way?"} Choose an arrow.`;
   }
